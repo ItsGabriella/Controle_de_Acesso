@@ -1,67 +1,138 @@
+// Controle de acesso: somente cartao/tag RFID (RC522)
 #include <Wire.h>
+#include <SPI.h>
+#include <MFRC522.h>
 #include <LiquidCrystal_I2C.h>
 #include <Servo.h>
-#include <Keypad.h>
 #include <EEPROM.h>
+#include <avr/wdt.h>
+#include <stddef.h>
+
+// Mude para 1, grave, ligue uma vez, volte para 0 e grave de novo.
+// Apaga mestre, cartoes e historico.
+#define APAGAR_TUDO 0
 
 // ---------- Configuracao ----------
-const char SENHA[] = "1826";
-const byte TAMANHO_SENHA = 4;
 const byte MAX_TENTATIVAS = 3;
+const byte MAX_CARTOES = 10;
 const unsigned long TEMPO_ABERTO_MS = 5000;
 const unsigned long TEMPO_NEGADO_MS = 2000;
-const unsigned long TEMPO_DIGITACAO_MS = 10000; // apaga senha incompleta
-const int ANGULO_FECHADO = 0;
-const int ANGULO_ABERTO = 90;
-
-// Bloqueio progressivo
+const unsigned long TEMPO_ADMIN_MS = 20000;
+const unsigned long TEMPO_RELEITURA_MS = 1500;
 const unsigned long TEMPOS_BLOQUEIO_MS[] = {10000UL, 30000UL, 60000UL};
+const byte NIVEIS_BLOQUEIO = sizeof(TEMPOS_BLOQUEIO_MS) / sizeof(TEMPOS_BLOQUEIO_MS[0]);
+const int ANGULO_FECHADO = 0;
+const int ANGULO_ABERTO = 80;
 
 // ---------- Pinos ----------
-const byte PINO_LED_VERDE = 4;
-const byte PINO_LED_VERMELHO = 5;
+const byte PINO_RFID_SS = 10;
+const byte PINO_RFID_RST = 9;
+const byte PINO_LED_VERDE = 3;
+const byte PINO_LED_VERMELHO = 4;
 const byte PINO_SERVO = 6;
-const byte PINO_BUZZER = 8;
+const byte PINO_BUZZER = 5;
 
-// ---------- Teclado ----------
-const byte LINHAS = 4;
-const byte COLUNAS = 4;
-char teclas[LINHAS][COLUNAS] = {
-  {'1', '2', '3', 'A'},
-  {'4', '5', '6', 'B'},
-  {'7', '8', '9', 'C'},
-  {'*', '0', '#', 'D'}
+// ---------- Dados gravados na EEPROM ----------
+struct Cartao {
+  byte tamanho;   // 0 = posicao livre
+  byte uid[10];
 };
-byte pinosLinhas[LINHAS] = {13, 12, 11, 10}; // L1, L2, L3, L4
-byte pinosColunas[COLUNAS] = {9, 7, 3, 2};   // C1, C2, C3, C4
-Keypad teclado = Keypad(makeKeymap(teclas), pinosLinhas, pinosColunas, LINHAS, COLUNAS);
 
-// Endereco 0x20 (32) no Tinkercad. LCD fisico: geralmente 0x27 ou 0x3F.
-LiquidCrystal_I2C lcd(0x20, 16, 2);
+struct Config {   // muda raramente, protegida por soma de verificacao
+  uint16_t assinatura;
+  Cartao mestre;
+  Cartao cartoes[MAX_CARTOES];
+  uint16_t soma;  // precisa ser o ultimo campo
+};
+
+struct Seguranca { // sobrevive a desligar e ligar
+  byte erros;
+  byte nivelBloqueio;
+  byte alarme;
+};
+
+const uint16_t ASSINATURA = 0xAC02;
+const int END_CONFIG = 0;
+const int END_SEGURANCA = 200;
+
+// Historico
+const int END_HIST_POS = 256;
+const int END_HIST_TOTAL = 257;
+const int INICIO_REGISTROS = 258;
+const byte MAX_REGISTROS = 100;
+const byte TAM_REGISTRO = 5;
+
+enum Resultado { OK_CARTAO, ERRO_CARTAO, BLOQUEIO, ADMIN_ABERTO };
+enum Estado { SEM_MESTRE, FECHADO, LIBERADO, NEGADO, BLOQUEADO, ADMIN, FALHA };
+
+static_assert(sizeof(Config) <= END_SEGURANCA, "Config grande demais");
+
+// ---------- Objetos e variaveis ----------
+MFRC522 rfid(PINO_RFID_SS, PINO_RFID_RST);
+LiquidCrystal_I2C lcd27(0x27, 16, 2);
+LiquidCrystal_I2C lcd3F(0x3F, 16, 2);
+LiquidCrystal_I2C* lcd = &lcd27;
 Servo cancela;
 
-// ---------- Estados ----------
-enum Estado { FECHADO, LIBERADO, NEGADO, BLOQUEADO };
+Config cfg;
+Seguranca seg;
 Estado estado = FECHADO;
 
-char digitado[TAMANHO_SENHA + 1] = "";
-byte quantidade = 0;
-byte erros = 0;
-byte nivelBloqueio = 0;                 // quantos bloqueios seguidos ja ocorreram
-bool alarmeAtivo = false;               // true = buzzer tocando ate acertar a senha
 unsigned long tempoBloqueioAtual = 0;
 int ultimoRestante = -1;
 unsigned long inicioEstado = 0;
-unsigned long ultimaTecla = 0;
+Cartao ultimoCartao;
+unsigned long ultimaLeitura = 0;
+unsigned long ultimaChecagemRfid = 0;
 
-// ---------- HISTORICO NA EEPROM ----------
-const byte MAX_REGISTROS = 100;
-const int INICIO_REGISTROS = 2;
-const byte TAM_REGISTRO = 5;
+// ---------- Memoria ----------
+uint16_t calcularSoma() {
+  const byte* p = (const byte*)&cfg;
+  uint16_t soma = 0x5A5A;
+  for (size_t i = 0; i < offsetof(Config, soma); i++)
+    soma = (uint16_t)(soma * 31 + p[i]);
+  return soma;
+}
 
+void salvarConfig() {
+  cfg.soma = calcularSoma();
+  EEPROM.put(END_CONFIG, cfg);
+}
+
+void salvarSeguranca() {
+  EEPROM.put(END_SEGURANCA, seg);
+}
+
+void limparHistorico() {
+  EEPROM.update(END_HIST_POS, 0);
+  EEPROM.update(END_HIST_TOTAL, 0);
+}
+
+void apagarTudo() {
+  memset(&cfg, 0, sizeof(cfg));
+  memset(&seg, 0, sizeof(seg));
+  cfg.assinatura = ASSINATURA;
+  salvarConfig();
+  salvarSeguranca();
+  limparHistorico();
+}
+
+// Retorna false se a memoria estiver corrompida
+bool carregarDados() {
+  EEPROM.get(END_CONFIG, cfg);
+  if (APAGAR_TUDO || cfg.assinatura != ASSINATURA) {
+    apagarTudo(); // primeira vez
+    return true;
+  }
+  if (cfg.soma != calcularSoma()) return false;
+  EEPROM.get(END_SEGURANCA, seg);
+  return true;
+}
+
+// ---------- Historico ----------
 void registrar(byte resultado) {
-  byte pos = EEPROM.read(0);
-  byte total = EEPROM.read(1);
+  byte pos = EEPROM.read(END_HIST_POS);
+  byte total = EEPROM.read(END_HIST_TOTAL);
   if (pos >= MAX_REGISTROS) pos = 0;
   if (total > MAX_REGISTROS) total = 0;
 
@@ -72,19 +143,21 @@ void registrar(byte resultado) {
 
   pos = (pos + 1) % MAX_REGISTROS;
   if (total < MAX_REGISTROS) total++;
-  EEPROM.update(0, pos);
-  EEPROM.update(1, total);
+  EEPROM.update(END_HIST_POS, pos);
+  EEPROM.update(END_HIST_TOTAL, total);
 }
 
 void mostrarHistorico() {
-  byte pos = EEPROM.read(0);
-  byte total = EEPROM.read(1);
+  byte pos = EEPROM.read(END_HIST_POS);
+  byte total = EEPROM.read(END_HIST_TOTAL);
   if (total == 0 || total > MAX_REGISTROS || pos >= MAX_REGISTROS) {
     Serial.println(F("Historico vazio."));
     return;
   }
   Serial.println(F("--- HISTORICO (mais recente primeiro) ---"));
+  Serial.println(F("(tempo contado desde que o Arduino foi ligado)"));
   for (byte i = 1; i <= total; i++) {
+    wdt_reset(); // a impressao completa e demorada
     int idx = ((int)pos - i + MAX_REGISTROS) % MAX_REGISTROS;
     int endereco = INICIO_REGISTROS + idx * TAM_REGISTRO;
     uint32_t t;
@@ -92,193 +165,317 @@ void mostrarHistorico() {
     byte res = EEPROM.read(endereco + 4);
 
     char buf[16];
-    sprintf(buf, "%02lu:%02lu:%02lu", t / 3600UL, (t / 60UL) % 60UL, t % 60UL);
+    snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu",
+             (unsigned long)(t / 3600UL),
+             (unsigned long)((t / 60UL) % 60UL),
+             (unsigned long)(t % 60UL));
     Serial.print(buf);
-    if (res == 1) Serial.println(F("  ACESSO LIBERADO"));
-    else if (res == 2) Serial.println(F("  SENHA INCORRETA - BLOQUEIO"));
-    else Serial.println(F("  SENHA INCORRETA"));
-  }
-  Serial.println(F("-----------------------------------------"));
-}
-
-void limparHistorico() {
-  EEPROM.update(0, 0);
-  EEPROM.update(1, 0);
-  Serial.println(F("Historico apagado."));
-}
-
-void lerSerial() {
-  if (Serial.available()) {
-    char c = toupper(Serial.read());
-    if (c == 'H') mostrarHistorico();
-    else if (c == 'C') limparHistorico();
-  }
-}
-
-// ---------- Som ----------
-// Bipe curto que NAO interrompe o alarme quando ele esta ativo
-void bipar(unsigned int frequencia, unsigned long duracao) {
-  if (!alarmeAtivo) tone(PINO_BUZZER, frequencia, duracao);
-}
-
-// ---------- Display ----------
-void mostrar(const char* linha1, const char* linha2) {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(linha1);
-  lcd.setCursor(0, 1);
-  lcd.print(linha2);
-}
-
-void mostrarDigitacao() {
-  char mascara[TAMANHO_SENHA + 1];
-  for (byte i = 0; i < quantidade; i++) mascara[i] = '*';
-  mascara[quantidade] = '\0';
-  mostrar(alarmeAtivo ? "ALARME! Senha:" : "Digite a senha:", mascara);
-}
-
-void limparSenha() {
-  quantidade = 0;
-  digitado[0] = '\0';
-}
-
-void mudarEstado(byte novo) {
-  estado = (Estado)novo;
-  inicioEstado = millis();
-  limparSenha();
-  if (!alarmeAtivo) noTone(PINO_BUZZER); // se o alarme esta ativo, ele continua
-  digitalWrite(PINO_LED_VERDE, estado == LIBERADO ? HIGH : LOW);
-  digitalWrite(PINO_LED_VERMELHO, estado == LIBERADO ? LOW : HIGH);
-  cancela.write(estado == LIBERADO ? ANGULO_ABERTO : ANGULO_FECHADO);
-
-  if (estado == FECHADO) {
-    mostrarDigitacao();
-    Serial.print("Aguardando senha");
-  } else if (estado == LIBERADO) {
-    mostrar("Acesso liberado", "Porta aberta");
-    tone(PINO_BUZZER, 1500, 200); // bip de confirmacao
-    Serial.print("Acesso liberado");
-  } else if (estado == NEGADO) {
-    if (alarmeAtivo) {
-      mostrar("Senha incorreta", "Alarme ativo");
-    } else {
-      char linha2[17];
-      snprintf(linha2, sizeof(linha2), "Tentativa %d/%d", erros, MAX_TENTATIVAS);
-      mostrar("Senha incorreta", linha2);
+    switch (res) {
+      case OK_CARTAO:    Serial.println(F("  ACESSO LIBERADO")); break;
+      case ERRO_CARTAO:  Serial.println(F("  CARTAO NEGADO")); break;
+      case BLOQUEIO:     Serial.println(F("  TAG NEGADA - BLOQUEIO")); break;
+      case ADMIN_ABERTO: Serial.println(F("  MODO ADMIN")); break;
+      default:           Serial.println(F("  ?")); break;
     }
-    bipar(400, 600); // som de erro (so se nao houver alarme)
-    Serial.print("Senha incorreta");
-  } else {
-    // bloqueio progressivo: o tempo aumenta a cada bloqueio seguido
-    byte indice = nivelBloqueio;
-    if (indice > 2) indice = 2;
-    tempoBloqueioAtual = TEMPOS_BLOQUEIO_MS[indice];
-    nivelBloqueio++;
-    ultimoRestante = -1;
-    alarmeAtivo = true;          // alarme so para com a senha correta
-    mostrar("ALERTA:", "BLOQUEADO");
-    tone(PINO_BUZZER, 2000);     // alarme continuo
-    Serial.print("ALERTA: sistema bloqueado por ");
-    Serial.print(tempoBloqueioAtual / 1000);
-    Serial.print("s");
   }
-  Serial.print(" - ms: ");
+}
+
+// H mostra o historico, C apaga
+void lerSerial() {
+  if (!Serial.available()) return;
+  char c = toupper(Serial.read());
+  if (c == 'H') mostrarHistorico();
+  else if (c == 'C') {
+    limparHistorico();
+    Serial.println(F("Historico apagado."));
+  }
+}
+
+// ---------- Cartoes ----------
+bool mesmoCartao(const Cartao& a, const Cartao& b) {
+  return a.tamanho > 0 && a.tamanho == b.tamanho &&
+         memcmp(a.uid, b.uid, a.tamanho) == 0;
+}
+
+int procurarCartao(const Cartao& c) {
+  for (byte i = 0; i < MAX_CARTOES; i++)
+    if (mesmoCartao(cfg.cartoes[i], c)) return i;
+  return -1;
+}
+
+bool lerCartao(Cartao& c) {
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return false;
+  memset(&c, 0, sizeof(c));
+  c.tamanho = rfid.uid.size > 10 ? 10 : rfid.uid.size;
+  memcpy(c.uid, rfid.uid.uidByte, c.tamanho);
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  unsigned long agora = millis();
+  bool repetido = mesmoCartao(c, ultimoCartao) && agora - ultimaLeitura < TEMPO_RELEITURA_MS;
+  ultimoCartao = c;
+  ultimaLeitura = agora;
+  return !repetido;
+}
+
+// Reinicia o leitor caso ele trave (comum com ruido do servo)
+void verificarLeitor() {
+  if (millis() - ultimaChecagemRfid < 3000) return;
+  ultimaChecagemRfid = millis();
+  byte versao = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  if (versao == 0x00 || versao == 0xFF) {
+    Serial.println(F("Leitor RFID sem resposta, reiniciando."));
+    rfid.PCD_Init();
+  }
+}
+
+// ---------- Som e display ----------
+// Bipe curto que NAO interrompe o alarme
+void bipar(unsigned int frequencia, unsigned long duracao) {
+  if (!seg.alarme) tone(PINO_BUZZER, frequencia, duracao);
+}
+
+void mostrar(const char* linha1, const char* linha2) {
+  lcd->clear();
+  lcd->setCursor(0, 0);
+  lcd->print(linha1);
+  lcd->setCursor(0, 1);
+  lcd->print(linha2);
+}
+
+void mostrarEspera() {
+  if (estado == ADMIN) mostrar("ADMIN: aproxime", "cartao/tag");
+  else if (seg.alarme) mostrar("ALARME!", "Use cartao/tag");
+  else mostrar("Aproxime o", "cartao/tag...");
+}
+
+// ---------- Estados ----------
+void mudarEstado(Estado novo) {
+  estado = novo;
+  inicioEstado = millis();
+  if (seg.alarme) tone(PINO_BUZZER, 2000);
+  else noTone(PINO_BUZZER);
+
+  bool aberto = (estado == LIBERADO);
+  digitalWrite(PINO_LED_VERDE, aberto ? HIGH : LOW);
+  digitalWrite(PINO_LED_VERMELHO, aberto ? LOW : HIGH);
+  cancela.write(aberto ? ANGULO_ABERTO : ANGULO_FECHADO);
+
+  switch (estado) {
+    case SEM_MESTRE:
+      mostrar("Cadastro inicial", "Passe o MESTRE");
+      break;
+    case FECHADO:
+      mostrarEspera();
+      break;
+    case LIBERADO:
+      mostrar("Acesso liberado", "Porta aberta");
+      bipar(1500, 200);
+      break;
+    case NEGADO: {
+      char linha2[17];
+      snprintf(linha2, sizeof(linha2), "Tentativa %d/%d", seg.erros, MAX_TENTATIVAS);
+      mostrar("Acesso negado", seg.alarme ? "Alarme ativo" : linha2);
+      bipar(400, 600);
+      break;
+    }
+    case BLOQUEADO: {
+      byte indice = seg.nivelBloqueio > 0 ? seg.nivelBloqueio - 1 : 0;
+      if (indice >= NIVEIS_BLOQUEIO) indice = NIVEIS_BLOQUEIO - 1;
+      tempoBloqueioAtual = TEMPOS_BLOQUEIO_MS[indice];
+      ultimoRestante = -1;
+      mostrar("ALERTA:", "BLOQUEADO");
+      break;
+    }
+    case ADMIN:
+      mostrarEspera();
+      break;
+    case FALHA:
+      mostrar("Memoria com erro", "Regrave o codigo");
+      break;
+  }
+
+  switch (estado) {
+    case FECHADO:  Serial.print(F("Aguardando tag")); break;
+    case LIBERADO: Serial.print(F("Acesso liberado")); break;
+    case NEGADO:   Serial.print(F("Tag nao cadastrada")); break;
+    case BLOQUEADO:
+      Serial.print(F("ALERTA: sistema bloqueado por "));
+      Serial.print(tempoBloqueioAtual / 1000);
+      Serial.print(F("s"));
+      break;
+    case ADMIN:    Serial.print(F("Modo admin")); break;
+    default:       return;
+  }
+  Serial.print(F(" - ms: "));
   Serial.println(inicioEstado);
 }
 
-void conferirSenha() {
-  if (strcmp(digitado, SENHA) == 0) {
-    erros = 0;
-    nivelBloqueio = 0;     // acertou: zera o nivel de bloqueio
-    alarmeAtivo = false;   // acertou: desliga o alarme
-    registrar(1);
-    mudarEstado(LIBERADO);
+void liberarAcesso(Resultado como) {
+  seg.erros = 0;
+  seg.nivelBloqueio = 0;
+  seg.alarme = 0;
+  salvarSeguranca();
+  registrar(como);
+  mudarEstado(LIBERADO);
+}
+
+// Cartao desconhecido conta como tentativa
+void negarAcesso(Resultado motivo) {
+  seg.erros++;
+  if (seg.erros >= MAX_TENTATIVAS) {
+    if (seg.nivelBloqueio < NIVEIS_BLOQUEIO) seg.nivelBloqueio++;
+    seg.alarme = 1; // so para com cartao valido
+    salvarSeguranca();
+    registrar(BLOQUEIO);
+    mudarEstado(BLOQUEADO);
   } else {
-    erros++;
-    if (erros >= MAX_TENTATIVAS) {
-      registrar(2);
-      mudarEstado(BLOQUEADO);
-    } else {
-      registrar(0);
-      mudarEstado(NEGADO);
-    }
+    salvarSeguranca();
+    registrar(motivo);
+    mudarEstado(NEGADO);
   }
 }
 
-// # confirma, * apaga, A mostra o historico
-void tratarTecla(char tecla) {
-  if (tecla >= '0' && tecla <= '9') {
-    if (quantidade < TAMANHO_SENHA) {
-      digitado[quantidade++] = tecla;
-      digitado[quantidade] = '\0';
-    }
-  } else if (tecla == '*') {
-    limparSenha();
-  } else if (tecla == '#') {
-    if (quantidade > 0) {
-      conferirSenha();
+// ---------- Eventos ----------
+void avisarAdmin(const char* linha1, const char* linha2) {
+  mostrar(linha1, linha2);
+  bipar(1500, 150);
+  delay(1200);
+  inicioEstado = millis();
+  mostrarEspera();
+}
+
+void tratarCartao(const Cartao& c) {
+  if (estado == SEM_MESTRE) {
+    cfg.mestre = c;
+    salvarConfig();
+    mudarEstado(ADMIN);
+    avisarAdmin("Mestre salvo", "");
+    return;
+  }
+
+  bool ehMestre = mesmoCartao(c, cfg.mestre);
+
+  if (estado == ADMIN) {
+    if (ehMestre) {
+      mudarEstado(FECHADO);
       return;
     }
-  } else if (tecla == 'A') {
-    mostrarHistorico();
+    int i = procurarCartao(c);
+    if (i >= 0) {
+      memset(&cfg.cartoes[i], 0, sizeof(Cartao));
+      salvarConfig();
+      avisarAdmin("Cartao", "REMOVIDO");
+      return;
+    }
+    for (byte j = 0; j < MAX_CARTOES; j++) {
+      if (cfg.cartoes[j].tamanho == 0) {
+        cfg.cartoes[j] = c;
+        salvarConfig();
+        avisarAdmin("Cartao", "CADASTRADO");
+        return;
+      }
+    }
+    avisarAdmin("Memoria cheia", "");
     return;
-  } else {
-    return; // B, C e D nao sao usadas
   }
-  ultimaTecla = millis();
-  bipar(1000, 50); // bip da tecla (so se nao houver alarme)
-  mostrarDigitacao();
+
+  if (ehMestre) { // o mestre administra, nao abre a porta
+    seg.erros = 0;
+    seg.nivelBloqueio = 0;
+    seg.alarme = 0;
+    salvarSeguranca();
+    registrar(ADMIN_ABERTO);
+    mudarEstado(ADMIN);
+  } else if (procurarCartao(c) >= 0) {
+    liberarAcesso(OK_CARTAO); // para o bloqueio e o alarme
+  } else if (estado != BLOQUEADO) { // tag errada nao conta no bloqueio
+    negarAcesso(ERRO_CARTAO);
+  }
 }
 
-// Contagem regressiva na segunda linha durante o bloqueio
-void atualizarContagem(unsigned long agora) {
-  unsigned long decorrido = agora - inicioEstado;
-  if (decorrido >= tempoBloqueioAtual) return;
+void atualizarContagem(unsigned long decorrido) {
   int restante = (tempoBloqueioAtual - decorrido + 999) / 1000;
   if (restante != ultimoRestante) {
     ultimoRestante = restante;
-    lcd.setCursor(0, 1);
-    lcd.print("Aguarde ");
-    lcd.print(restante);
-    lcd.print("s    ");
+    lcd->setCursor(0, 1);
+    lcd->print("Aguarde ");
+    lcd->print(restante);
+    lcd->print("s    ");
   }
 }
 
+// ---------- Principal ----------
 void setup() {
+  MCUSR = 0;
+  wdt_disable();
+
   Serial.begin(9600);
   pinMode(PINO_BUZZER, OUTPUT);
   pinMode(PINO_LED_VERDE, OUTPUT);
   pinMode(PINO_LED_VERMELHO, OUTPUT);
+  cancela.write(ANGULO_FECHADO); // posicao definida antes de ligar o servo
   cancela.attach(PINO_SERVO);
-  lcd.init();
-  lcd.backlight();
 
-  mudarEstado(FECHADO);
+  Wire.begin();
+  Wire.beginTransmission(0x27);
+  if (Wire.endTransmission() != 0) lcd = &lcd3F;
+  lcd->init();
+  lcd->backlight();
+
+  SPI.begin();
+  rfid.PCD_Init();
+
+  if (!carregarDados()) {
+    mudarEstado(FALHA);
+  } else if (cfg.mestre.tamanho == 0) {
+    mudarEstado(SEM_MESTRE);
+  } else if (seg.erros >= MAX_TENTATIVAS && seg.alarme) {
+    mudarEstado(BLOQUEADO); // desligar e ligar nao fura o bloqueio
+  } else {
+    mudarEstado(FECHADO);
+  }
+
   Serial.println(F("Digite H para ver o historico, C para apagar."));
+  wdt_enable(WDTO_4S); // reinicia sozinho se travar
 }
 
 void loop() {
-  char tecla = teclado.getKey();
-  unsigned long agora = millis();
-  lerSerial();
+  wdt_reset();
+  if (estado == FALHA) return;
 
-  if (estado == FECHADO) {
-    if (tecla) {
-      tratarTecla(tecla);
-    } else if (quantidade > 0 && agora - ultimaTecla >= TEMPO_DIGITACAO_MS) {
-      limparSenha();
-      mostrarDigitacao();
-    }
-  } else if (estado == LIBERADO && agora - inicioEstado >= TEMPO_ABERTO_MS) {
-    mudarEstado(FECHADO);
-  } else if (estado == NEGADO && agora - inicioEstado >= TEMPO_NEGADO_MS) {
-    mudarEstado(FECHADO);
-  } else if (estado == BLOQUEADO) {
-    if (agora - inicioEstado >= tempoBloqueioAtual) {
-      erros = 0;
-      mudarEstado(FECHADO); // o alarme continua tocando ate acertar a senha
-    } else {
-      atualizarContagem(agora);
-    }
+  lerSerial();
+  verificarLeitor();
+
+  Cartao c;
+  if (estado != LIBERADO && estado != NEGADO && lerCartao(c)) {
+    tratarCartao(c);
+    return;
+  }
+
+  unsigned long agora = millis();
+  unsigned long decorrido = agora - inicioEstado;
+
+  switch (estado) {
+    case ADMIN:
+      if (decorrido >= TEMPO_ADMIN_MS) mudarEstado(FECHADO);
+      break;
+    case LIBERADO:
+      if (decorrido >= TEMPO_ABERTO_MS) mudarEstado(FECHADO);
+      break;
+    case NEGADO:
+      if (decorrido >= TEMPO_NEGADO_MS) mudarEstado(FECHADO);
+      break;
+    case BLOQUEADO:
+      if (decorrido >= tempoBloqueioAtual) {
+        seg.erros = 0;
+        salvarSeguranca();
+        mudarEstado(FECHADO); // o alarme continua ate um acesso valido
+      } else {
+        atualizarContagem(decorrido);
+      }
+      break;
+    default:
+      break;
   }
 }

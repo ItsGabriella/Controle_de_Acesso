@@ -8,7 +8,6 @@
 #include <avr/wdt.h>
 #include <stddef.h>
 
-// Mude para 1, grave, ligue uma vez, volte para 0 e grave de novo.
 // Apaga mestre, cartoes e historico.
 #define APAGAR_TUDO 0
 
@@ -45,7 +44,7 @@ struct Config {   // muda raramente, protegida por soma de verificacao
   uint16_t soma;  // precisa ser o ultimo campo
 };
 
-struct Seguranca { // sobrevive a desligar e ligar
+struct Seguranca { // sobrevive ao desligar e ligar
   byte erros;
   byte nivelBloqueio;
   byte alarme;
@@ -62,7 +61,7 @@ const int INICIO_REGISTROS = 258;
 const byte MAX_REGISTROS = 100;
 const byte TAM_REGISTRO = 5;
 
-enum Resultado { OK_CARTAO, ERRO_CARTAO, BLOQUEIO, ADMIN_ABERTO };
+enum Resultado { OK_CARTAO, ERRO_CARTAO, BLOQUEIO, ADMIN_ABERTO, ALARME_DESLIGADO };
 enum Estado { SEM_MESTRE, FECHADO, LIBERADO, NEGADO, BLOQUEADO, ADMIN, FALHA };
 
 static_assert(sizeof(Config) <= END_SEGURANCA, "Config grande demais");
@@ -175,6 +174,7 @@ void mostrarHistorico() {
       case ERRO_CARTAO:  Serial.println(F("  CARTAO NEGADO")); break;
       case BLOQUEIO:     Serial.println(F("  TAG NEGADA - BLOQUEIO")); break;
       case ADMIN_ABERTO: Serial.println(F("  MODO ADMIN")); break;
+      case ALARME_DESLIGADO: Serial.println(F("  ALARME DESLIGADO")); break;
       default:           Serial.println(F("  ?")); break;
     }
   }
@@ -218,7 +218,7 @@ bool lerCartao(Cartao& c) {
   return !repetido;
 }
 
-// Reinicia o leitor caso ele trave (comum com ruido do servo)
+// Reinicia o leitor caso ele trave 
 void verificarLeitor() {
   if (millis() - ultimaChecagemRfid < 3000) return;
   ultimaChecagemRfid = millis();
@@ -230,7 +230,7 @@ void verificarLeitor() {
 }
 
 // ---------- Som e display ----------
-// Bipe curto que NAO interrompe o alarme
+// Bipe curto que nao interrompe o alarme
 void bipar(unsigned int frequencia, unsigned long duracao) {
   if (!seg.alarme) tone(PINO_BUZZER, frequencia, duracao);
 }
@@ -380,16 +380,22 @@ void tratarCartao(const Cartao& c) {
     return;
   }
 
-  if (ehMestre) { // o mestre administra, nao abre a porta
+  if (ehMestre && seg.alarme) { // com alarme ativo, o mestre so desliga o alarme
     seg.erros = 0;
     seg.nivelBloqueio = 0;
     seg.alarme = 0;
     salvarSeguranca();
+    registrar(ALARME_DESLIGADO);
+    mudarEstado(FECHADO);
+    avisarAdmin("Alarme desligado", "Passe o cartao");
+  } else if (ehMestre) { // o mestre administra, nao abre a porta
+    seg.erros = 0;
+    seg.nivelBloqueio = 0;
     registrar(ADMIN_ABERTO);
     mudarEstado(ADMIN);
   } else if (procurarCartao(c) >= 0) {
-    liberarAcesso(OK_CARTAO); // para o bloqueio e o alarme
-  } else if (estado != BLOQUEADO) { // tag errada nao conta no bloqueio
+    liberarAcesso(OK_CARTAO); // so chega aqui fora do bloqueio; desliga o alarme
+  } else {
     negarAcesso(ERRO_CARTAO);
   }
 }
@@ -448,7 +454,8 @@ void loop() {
   verificarLeitor();
 
   Cartao c;
-  if (estado != LIBERADO && estado != NEGADO && lerCartao(c)) {
+  // Durante o bloqueio NENHUM cartao/tag e lido (nem valido, nem mestre)
+  if (estado != LIBERADO && estado != NEGADO && estado != BLOQUEADO && lerCartao(c)) {
     tratarCartao(c);
     return;
   }
